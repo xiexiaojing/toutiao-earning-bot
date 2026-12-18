@@ -1,0 +1,10 @@
+[Unit]
+Description=今日头条签到+宝箱（每天 08:19）
+
+[Timer]
+OnCalendar=*-*-* 08:19:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

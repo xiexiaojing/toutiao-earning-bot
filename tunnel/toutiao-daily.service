@@ -1,0 +1,9 @@
+[Unit]
+Description=今日头条签到+开宝箱
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/toutiao-bot
+ExecStart=/usr/bin/env ttbot.py daily
+Environment=TTBOT_SERIAL=127.0.0.1:5555
+TimeoutStartSec=900

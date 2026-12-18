@@ -1,0 +1,9 @@
+[Unit]
+Description=今日头条看广告赚钱
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/toutiao-bot
+ExecStart=/usr/bin/env ttbot.py ads 1
+Environment=TTBOT_SERIAL=127.0.0.1:5555
+TimeoutStartSec=600
