@@ -8,6 +8,7 @@
   ttbot.py signin        # 签到（含续签看视频）
   ttbot.py box           # 开宝箱
   ttbot.py ads [n]       # 看广告赚钱，n 次，上限 5
+  ttbot.py creator       # 创作中心发视频任务
   ttbot.py daily         # 签到 + 宝箱
 
 配置全部走环境变量（也可写在 ~/.config/toutiao-bot/env，键值同 .env）：
@@ -338,7 +339,10 @@ def main():
                 except ValueError:
                     pass
             results["ads"] = cmd_ads(state, n)
-        if cmd not in ("signin", "box", "daily", "ads"):
+        if cmd == "creator":
+            import creator
+            results["creator"] = creator.cmd_creator(state)
+        if cmd not in ("signin", "box", "daily", "ads", "creator"):
             log("未知命令：%s" % cmd)
             return 2
     except Exception as e:

@@ -26,20 +26,29 @@ def shot(name):
     return p
 
 
-_engine = None
-
-
 def ocr(path):
-    global _engine
-    from rapidocr_onnxruntime import RapidOCR
-    if _engine is None:
-        _engine = RapidOCR()
-    res, _ = _engine(str(path))
+    """OCR 后端：优先 RapidOCR（服务器），回退 macOS Vision（本机）。
+
+    两者都返回 [{"text", "x", "y", "score"}]，坐标是图片像素中心。
+    """
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        res, _ = RapidOCR()(str(path))
+        return [{"text": t, "x": sum(pt[0] for pt in box) / len(box),
+                 "y": sum(pt[1] for pt in box) / len(box), "score": float(s)}
+                for box, t, s in (res or [])]
+    except ImportError:
+        pass
+    import shutil
+    tool = os.getenv("TTBOT_OCR_TOOL", os.path.expanduser("~/.codex/tools/ocr"))
+    if not shutil.which(tool) and not os.path.exists(tool):
+        raise RuntimeError("没有 OCR 后端：装 rapidocr_onnxruntime，或设 TTBOT_OCR_TOOL")
+    r = subprocess.run([tool, str(path), "zh-Hans", "pos"], capture_output=True, text=True)
     out = []
-    for box, text, score in res or []:
-        xs = [pt[0] for pt in box]
-        ys = [pt[1] for pt in box]
-        out.append({"text": text, "x": sum(xs) / len(xs), "y": sum(ys) / len(ys), "score": float(score)})
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            out.append({"text": parts[2], "x": int(parts[0]), "y": int(parts[1]), "score": 1.0})
     return out
 
 
