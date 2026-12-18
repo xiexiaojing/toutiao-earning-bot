@@ -57,6 +57,15 @@ load_env_file()
 SERIAL = os.getenv("TTBOT_SERIAL", "127.0.0.1:5555")
 ADB = os.getenv("TTBOT_ADB") or shutil.which("adb") or "/opt/android-tools/platform-tools/adb"
 
+# 头条和脉脉共用同一部手机，不能同时抢前台、改输入法。
+# 锁的实现放在 ~/workspace/_shared/phone_lock.py，两个仓库各走自己的 sys.path。
+# **默认等 10 分钟**：脉脉发一条只要几十秒，头条的定时任务没必要因为撞上一次就整个失败。
+PHONE_LOCK_WAIT = float(os.getenv("TTBOT_LOCK_WAIT", "600"))
+_SHARED = Path.home() / "workspace" / "_shared"
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+from phone_lock import PhoneBusy, phone_lock  # noqa: E402
+
 _ocr_engine = None
 
 
@@ -130,6 +139,7 @@ def shot(name):
 
 
 def ocr(path):
+    """OCR 后端：优先 RapidOCR（服务器），回退 macOS Vision（本机）。"""
     global _ocr_engine
     if not path:
         return []
@@ -138,14 +148,29 @@ def ocr(path):
             from rapidocr_onnxruntime import RapidOCR
             _ocr_engine = RapidOCR()
         res, _ = _ocr_engine(str(path))
+        out = []
+        for box, text, score in res or []:
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            out.append({"text": text, "x": sum(xs) / len(xs), "y": sum(ys) / len(ys), "score": float(score)})
+        return out
+    except ImportError:
+        pass
     except Exception as e:
-        log("OCR 失败: %s" % str(e)[:120])
+        log("OCR 失败(RapidOCR): %s" % str(e)[:120])
         return []
+
+    import shutil
+    tool = os.getenv("TTBOT_OCR_TOOL", os.path.expanduser("~/.codex/tools/ocr"))
+    if not shutil.which(tool) and not os.path.exists(tool):
+        log("OCR 没有可用后端：装 rapidocr_onnxruntime，或设 TTBOT_OCR_TOOL")
+        return []
+    r = subprocess.run([tool, str(path), "zh-Hans", "pos"], capture_output=True, text=True)
     out = []
-    for box, text, score in res or []:
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        out.append({"text": text, "x": sum(xs) / len(xs), "y": sum(ys) / len(ys), "score": float(score)})
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            out.append({"text": parts[2], "x": int(parts[0]), "y": int(parts[1]), "score": 1.0})
     return out
 
 
@@ -324,32 +349,46 @@ def main():
         print(json.dumps({"status": "offline", "error": err}, ensure_ascii=False))
         return 1
 
-    wake()
-    results = {}
+    # 整段 adb 操作都在锁里：脉脉发帖时要等它跑完，不能抢前台。
     try:
-        if cmd in ("signin", "daily"):
-            results["signin"] = cmd_signin(state)
-        if cmd in ("box", "daily"):
-            results["box"] = cmd_box(state)
-        if cmd == "ads":
-            n = 1
-            if len(sys.argv) > 2:
-                try:
-                    n = max(1, min(5, int(sys.argv[2])))
-                except ValueError:
-                    pass
-            results["ads"] = cmd_ads(state, n)
-        if cmd == "creator":
-            import creator
-            results["creator"] = creator.cmd_creator(state)
-        if cmd not in ("signin", "box", "daily", "ads", "creator"):
-            log("未知命令：%s" % cmd)
-            return 2
-    except Exception as e:
-        log("执行异常：%s" % str(e)[:200])
-        results["exception"] = str(e)[:200]
+        lock = phone_lock("ttbot", wait=PHONE_LOCK_WAIT)
+        lock.__enter__()
+    except PhoneBusy as e:
+        log("手机被占用：%s" % e)
+        notify("[通知] 头条赚钱任务｜跳过\n%s\n时间：%s" % (str(e), time.strftime("%Y-%m-%d %H:%M")),
+               tag="ttbot-busy")
+        print(json.dumps({"status": "busy", "error": str(e)[:200]}, ensure_ascii=False))
+        return 1
+
+    try:
+        wake()
+        results = {}
+        try:
+            if cmd in ("signin", "daily"):
+                results["signin"] = cmd_signin(state)
+            if cmd in ("box", "daily"):
+                results["box"] = cmd_box(state)
+            if cmd == "ads":
+                n = 1
+                if len(sys.argv) > 2:
+                    try:
+                        n = max(1, min(5, int(sys.argv[2])))
+                    except ValueError:
+                        pass
+                results["ads"] = cmd_ads(state, n)
+            if cmd == "creator":
+                import creator
+                results["creator"] = creator.cmd_creator(state)
+            if cmd not in ("signin", "box", "daily", "ads", "creator"):
+                log("未知命令：%s" % cmd)
+                return 2
+        except Exception as e:
+            log("执行异常：%s" % str(e)[:200])
+            results["exception"] = str(e)[:200]
+        finally:
+            save_state(state)
     finally:
-        save_state(state)
+        lock.__exit__(None, None, None)
 
     ok_all = all(v is True for v in results.values()) and "exception" not in results
     lines = ["[通知] 头条赚钱任务｜%s｜%s" % ("成功" if ok_all else "部分失败", time.strftime("%Y-%m-%d %H:%M"))]

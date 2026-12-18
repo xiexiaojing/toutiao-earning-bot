@@ -153,16 +153,35 @@ def push_video(path):
 
 
 def pick_video():
-    """相机页 -> 相册 -> 选第一条（最新）-> 预览页。"""
+    """相机页 -> 相册 -> 选第一格（刚推入的那条）-> 预览页。
+
+    相册按时间倒序，push_video 刚扫进去的视频排在第一格。
+    不点中间格：那可能是手机主人自己的视频。
+    """
     items = dismiss_popups()
     if not _tap_text(items, "相册"):
         _tap_xy("album")
     time.sleep(2.5)
     dismiss_popups()
     time.sleep(1.0)
-    _tap_xy("first_video")
+    items = _dump("creator_album")
+    # 第一格缩略图的位置：相册网格左上角，时长标签在 (287,1150) 附近
+    first = find(items, "00:") or find(items, "0:")
+    if first and first["y"] > 1400:
+        tap(first["x"], first["y"] - 380)
+    else:
+        _tap_xy("first_video")
     time.sleep(3.5)
     return _dump("creator_preview")
+
+
+# 家里人视频的特征词：预览页出现这些就中止，不发布
+PRIVATE_HINTS = ("宝贝", "萌娃", "宝宝", "女儿", "孩子", "娃")
+
+
+def looks_private(items):
+    joined = " ".join(i["text"] for i in items)
+    return [h for h in PRIVATE_HINTS if h in joined]
 
 
 def publish_and_wait(items, seconds=90):
@@ -241,6 +260,11 @@ def cmd_creator_video(state):
         log("  预览页没出来")
         return False
     log("  预览页：%s" % [i["text"] for i in items][:12])
+    hints = looks_private(items)
+    if hints:
+        log("  预览页命中私密特征词 %s，中止发布（预期是技术视频 %s）" % (hints, video.name))
+        back()
+        return False
 
     ok, items = publish_and_wait(items)
     if not ok:
@@ -291,30 +315,34 @@ def cmd_creator_music(state):
         log("  预览页没出来")
         return False
     log("  预览页：%s" % [i["text"] for i in items][:12])
+    hints = looks_private(items)
+    if hints:
+        log("  预览页命中私密特征词 %s，中止发布（预期是技术视频 %s）" % (hints, video.name))
+        back()
+        return False
 
     # 点「选择配乐」，选第一条，关闭面板
-    if _tap_text(items, "选择配乐"):
-        time.sleep(3.0)
-        items = _dump("creator_music_panel")
-        if not _tap_text(items, "创作的原声"):
-            hit = find(items, "配乐")
-            if hit:
-                tap(hit["x"], hit["y"] + 130)
-        time.sleep(5.0)
-        items = _dump("creator_music_selected")
-        if find(items, "音量") or "旁白" in " ".join(i["text"] for i in items):
-            # 配乐面板还开着，关掉
-            hit = find(items, "×")
-            if hit:
-                tap(hit["x"], hit["y"])
-            else:
-                _tap_xy("music_close")
-            time.sleep(2.0)
-            items = _dump("creator_preview2")
-        log("  配乐已选")
-    else:
+    if not _tap_text(items, "选择配乐"):
         log("  预览页没有「选择配乐」按钮，屏幕：%s" % [i["text"] for i in items][:12])
         return False
+    time.sleep(3.0)
+    items = _dump("creator_music_panel")
+    if not _tap_text(items, "创作的原声"):
+        hit = find(items, "配乐")
+        if hit:
+            tap(hit["x"], hit["y"] + 130)
+    time.sleep(5.0)
+    items = _dump("creator_music_selected")
+    if find(items, "音量") or "旁白" in " ".join(i["text"] for i in items):
+        # 配乐面板还开着，关掉
+        hit = find(items, "×")
+        if hit:
+            tap(hit["x"], hit["y"])
+        else:
+            _tap_xy("music_close")
+        time.sleep(2.0)
+        items = _dump("creator_preview2")
+    log("  配乐已选")
 
     ok, items = publish_and_wait(items)
     if not ok:
@@ -428,12 +456,16 @@ def cmd_creator(state):
 
 
 def video_pool():
-    """视频池：TTBOT_VIDEO_POOL 目录下的 mp4，按名字排序。"""
-    dirs = []
-    env = os.getenv("TTBOT_VIDEO_POOL", "")
+    """视频池：只放技术视频，不放手机主人自己的家庭视频。
+
+    顺序：TTBOT_VIDEO_POOL（如设了非空值就只用它）> $TTBOT_HOME/videos-tech。
+    旧的 $TTBOT_HOME/videos 混有生活视频，不再作为默认。
+    """
+    env = os.getenv("TTBOT_VIDEO_POOL", "").strip()
     if env:
-        dirs.extend(Path(p).expanduser() for p in env.split(os.pathsep) if p.strip())
-    dirs.append(Path(os.getenv("TTBOT_HOME", Path.home() / ".local/share/toutiao-bot")) / "videos")
+        dirs = [Path(p).expanduser() for p in env.split(os.pathsep) if p.strip()]
+    else:
+        dirs = [Path(os.getenv("TTBOT_HOME", Path.home() / ".local/share/toutiao-bot")) / "videos-tech"]
     seen, out = set(), []
     for d in dirs:
         if not d.is_dir():
