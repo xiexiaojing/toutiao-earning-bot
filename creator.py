@@ -8,12 +8,15 @@
   发视频记录日常      0.2 元  视频 ≥5 秒
   拍音乐特效视频      0.3 元  视频 ≥5 秒且带音乐或特效
 
-流程：创作中心点任务「去完成」→ 编辑器输入文案 / 相册选视频 → 配乐或定位
-      → 发布 → 回到创作中心确认任务变成「已完成」或「审核中」。
+流程：创作中心点任务「去完成」→ 相册选视频 / 编辑器输入文案 → 配乐或定位
+      → 一键发布 → 关掉「分享至」面板 → 回创作中心确认任务变成「已完成」或「审核中」。
 
 只用 ttbot 的公共能力（adb / 截图 / OCR / 点击），不重复实现。
 中文输入走 ADBKeyboard 广播：`input text` 不支持非 ASCII。
+
+坐标按 1080x2340、density 440 标定（2026-12-19 按头条当前版本重新走了一遍）。
 """
+import base64
 import os
 import random
 import time
@@ -24,19 +27,19 @@ from ttbot import PKG, adb, back, find, log, ocr, shot, swipe, tap
 # 1080x2340 固定坐标；换机型要重标
 XY = {
     "tab_mine": (968, 2184),
-    "creator_entry": (166, 920),
-    "publish_plus": (937, 162),
-    "album": (858, 1894),
-    "first_video": (178, 690),
-    "publish_btn": (788, 2107),
-    "label_ai": (542, 1466),
-    "dialog_ok": (538, 2020),
-    "share_close": (1002, 1498),
-    "note_editor_input": (197, 400),
-    "add_location": (166, 1071),
-    "music_pick": (538, 165),
-    "music_first": (428, 903),
-    "music_close": (783, 165),
+    "creator_entry": (233, 920),
+    "splash_skip": (984, 105),
+    "album": (866, 1710),
+    # 相册第一格（推入的那条排第一；左边第一格是「拍摄」）
+    "first_video": (535, 600),
+    "publish_btn": (934, 2113),
+    "share_close": (1000, 1498),
+    "note_editor_input": (400, 396),
+    "note_publish": (945, 142),
+    "add_location": (160, 1060),
+    "music_pick": (570, 160),
+    "music_first": (400, 860),
+    "music_close": (1000, 624),
 }
 
 # 笔记观点文案池：从本机公众号文章里提炼的一句话观点，每条 ≥15 字
@@ -51,7 +54,18 @@ NOTE_POOL = [
     "写代码和写文章有一个共同点：检查清单决定了你能走多远。清单越具体，返工越少。",
 ]
 
-NOTE_LOCATION = "北京金澳国际公寓"
+# 微头条文案池：和笔记分开轮换，避免同一天两条内容重复
+MICRO_POOL = [
+    "今天读到一句话很有用：写清楚验收标准，比写成什么样更重要。",
+    "调试时最贵的一步不是改代码，是先把现象描述准确。",
+    "把需求拆成能验证的小步，返工次数会少很多。",
+    "工具再多，最后都要落到一个能重复执行的检查清单上。",
+    "给 AI 派活和给人派活一样：交代目标、交代边界、交代怎么验收。",
+    "文档写得糙，最先被坑的是三个月后的自己。",
+]
+
+# 位置列表：第一行「天津市」，第二行「天津市·和平区」，取第二行（2026-12-20 坐标实测）
+LOCATION_ROW_Y = 394
 
 
 def _tap_xy(name):
@@ -59,8 +73,15 @@ def _tap_xy(name):
     tap(x, y)
 
 
-def _dump(tag):
-    return ocr(shot(tag))
+def _dump(tag, tries=1, delay=1.5):
+    """截图 + OCR。App 刚启动时第一张常常是 0 字节，允许重试。"""
+    for i in range(tries):
+        items = ocr(shot(tag))
+        if items:
+            return items
+        if i < tries - 1:
+            time.sleep(delay)
+    return []
 
 
 def _tap_text(items, sub, nth=0, what=""):
@@ -73,12 +94,33 @@ def _tap_text(items, sub, nth=0, what=""):
 
 
 def input_text(text):
-    """用 ADBKeyboard 输入中文（`input text` 只支持 ASCII）。"""
+    """用 ADBKeyboard 输入中文。
+
+    长中文串走 ADB_INPUT_TEXT 会被截断或整条丢掉（2026-12-20 实测 59 字一条没进去），
+    改用 ADB_INPUT_B64；短串 TEXT 正常，但统一走 B64 省得两套路径各坏一次。
+    """
     adb("shell", "ime", "enable", "com.android.adbkeyboard/.AdbIME")
     adb("shell", "ime", "set", "com.android.adbkeyboard/.AdbIME")
     time.sleep(0.8)
-    adb("shell", "am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", text)
-    time.sleep(1.0)
+    b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64)
+    time.sleep(1.5)
+
+
+def ime_ready():
+    out = adb("shell", "settings", "get", "secure", "default_input_method")
+    return "adbkeyboard" in out.lower()
+
+
+def _typed(items, text):
+    """编辑器里是否已出现文案：按三段锚点判断，容忍 OCR 单字误识。"""
+    flat = " ".join(i["text"] for i in items).replace(" ", "")
+    if "说点什么" in flat:
+        return False
+    n = len(text)
+    anchors = [text[:6], text[n // 2:n // 2 + 6], text[-6:]]
+    hits = sum(1 for a in anchors if a and a in flat)
+    return hits >= 2
 
 
 def clear_text():
@@ -86,33 +128,74 @@ def clear_text():
     time.sleep(0.8)
 
 
-def dismiss_popups():
-    """关掉发布页常见的两个运营弹窗（收益权益提示 / 活动引导）。"""
-    items = _dump("creator_popup")
-    texts = " ".join(i["text"] for i in items)
-    if "发小视频可以赚收益" in texts or "我知道了" in texts:
-        _tap_text(items, "我知道了")
-        time.sleep(1.2)
-        items = _dump("creator_popup2")
-    if "直接退出" in " ".join(i["text"] for i in items):
-        _tap_text(items, "直接退出")
-        time.sleep(1.2)
-        items = _dump("creator_popup3")
+def _foreground():
+    out = adb("shell", "dumpsys", "window")
+    for line in out.splitlines():
+        if "mCurrentFocus" in line:
+            return line
+    return ""
+
+
+def _restart_app():
+    """清栈启动头条，停在主界面。
+
+    只 force-stop 再 start 不够：Android 会把上次的任务栈（比如「豆包」聊天页）原样恢复，
+    结果前台根本不是主界面，「我的」和底部导航都不在。用 CLEAR_TASK 起，并对残留的
+    非主界面反复返回。
+    """
+    adb("shell", "am", "force-stop", PKG)
+    time.sleep(1.5)
+    adb("shell", "am", "start", "--activity-clear-task", "-n", "%s/.activity.MainActivity" % PKG)
+    time.sleep(6.0)
+    for _ in range(3):
+        if "activity.MainActivity" in _foreground():
+            return True
+        log("  前台不是头条主界面，返回一层")
+        back()
+        time.sleep(1.0)
+    return "activity.MainActivity" in _foreground()
+
+
+def dismiss_popups(attempts=3):
+    """关掉开屏广告和运营弹窗（跳过广告 / 我知道了 / 直接退出）。"""
+    items = _dump("creator_popup", tries=4, delay=2.0)
+    for _ in range(attempts):
+        texts = " ".join(i["text"] for i in items)
+        hit = False
+        for label in ("跳过广告", "我知道了", "直接退出"):
+            if label in texts and _tap_text(items, label):
+                hit = True
+                time.sleep(1.5)
+                items = _dump("creator_popup_after", tries=2, delay=1.5)
+                break
+        if not hit:
+            break
     return items
 
 
 def open_creator():
-    adb("shell", "am", "force-stop", PKG)
-    time.sleep(1.5)
-    adb("shell", "am", "start", "-n", "%s/.activity.MainActivity" % PKG)
-    time.sleep(4.0)
+    """重启 App → 我的 → 创作中心。开屏广告会挡住，先关掉。"""
+    if not _restart_app():
+        log("  头条没回到主界面")
+        return False
+    dismiss_popups()
     _tap_xy("tab_mine")
     time.sleep(2.5)
-    items = _dump("creator_mine")
+    for _ in range(3):
+        items = _dump("creator_mine", tries=2, delay=2.0)
+        if items:
+            break
+        time.sleep(3.0)
     if not _tap_text(items, "创作中心"):
-        return False
+        _tap_xy("creator_entry")
     time.sleep(4.0)
-    return True
+    for _ in range(3):
+        items = _dump("creator_home", tries=2, delay=2.0)
+        if "激励任务" in " ".join(i["text"] for i in items):
+            return True
+        log("  创作中心还在加载，重试")
+        time.sleep(4.0)
+    return False
 
 
 def scroll_to_task(items, keyword="发视频记录日常", tries=4):
@@ -121,19 +204,25 @@ def scroll_to_task(items, keyword="发视频记录日常", tries=4):
         got = find(items, keyword)
         if got and 300 < got["y"] < 2000:
             return items, True
-        swipe(540, 1700, 540, 1000, 700)
+        swipe(540, 1800, 540, 900, 600)
         time.sleep(1.8)
         items = _dump("creator_task")
     return items, bool(find(items, keyword))
 
 
-def task_done(items, keyword="发视频记录日常"):
-    """任务行附近是不是「已完成」或「审核中」。"""
+def task_row(items, keyword):
     row = find(items, keyword)
     if not row:
-        return None
+        return None, ""
     near = [i for i in items if abs(i["y"] - row["y"]) < 90]
-    joined = " ".join(i["text"] for i in near)
+    return row, " ".join(i["text"] for i in near)
+
+
+def task_done(items, keyword="发视频记录日常"):
+    """任务行附近是不是「已完成」或「审核中」。"""
+    row, joined = task_row(items, keyword)
+    if not row:
+        return None
     if "已完成" in joined or "审核中" in joined:
         return True
     if "去完成" in joined:
@@ -141,36 +230,58 @@ def task_done(items, keyword="发视频记录日常"):
     return None
 
 
+def tap_task_start(items, keyword):
+    """点该任务行右侧的「去完成」。
+
+    页面上同时有多行「去完成」，必须按任务行的 y 就近取，不能取第一个。
+    """
+    row, _ = task_row(items, keyword)
+    if not row:
+        log("  没找到任务行「%s」" % keyword)
+        return False
+    cands = [i for i in items if "去完成" in i["text"] and abs(i["y"] - row["y"]) < 130]
+    if cands:
+        tap(cands[0]["x"], cands[0]["y"])
+        return True
+    if find(items, "去完成"):
+        log("  「%s」行附近没有「去完成」，可能已经完成" % keyword)
+    return False
+
+
 def push_video(path):
-    """推进手机相册并触发媒体扫描，返回远端文件名。"""
+    """推到手机相册，改 mtime 并触发媒体扫描。
+
+    头条相册按拍摄时间排序，直接 push 的新文件会排在后面；
+    touch 一次让 datetaken 变成现在，重新扫描后就排第一格。
+    """
     remote = "/sdcard/Movies/%s" % Path(path).name
     log("  推视频 %s -> %s" % (Path(path).name, remote))
     adb("push", str(path), remote, timeout=600)
+    adb("shell", "touch", remote)
     adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
         "-d", "file://%s" % remote)
     time.sleep(2)
     return remote
 
 
-def pick_video():
-    """相机页 -> 相册 -> 选第一格（刚推入的那条）-> 预览页。
-
-    相册按时间倒序，push_video 刚扫进去的视频排在第一格。
-    不点中间格：那可能是手机主人自己的视频。
-    """
+def open_album():
+    """相机页 -> 相册。相册按时间倒序，第一格就是刚推入的技术视频。"""
     items = dismiss_popups()
     if not _tap_text(items, "相册"):
         _tap_xy("album")
     time.sleep(2.5)
     dismiss_popups()
     time.sleep(1.0)
-    items = _dump("creator_album")
-    # 第一格缩略图的位置：相册网格左上角，时长标签在 (287,1150) 附近
-    first = find(items, "00:") or find(items, "0:")
-    if first and first["y"] > 1400:
-        tap(first["x"], first["y"] - 380)
-    else:
-        _tap_xy("first_video")
+    return _dump("creator_album")
+
+
+def pick_first_video():
+    """相册第一格 -> 预览页。
+
+    不点中间靠下的格子：那可能是手机主人自己的视频。
+    第一行中间格是「最新一条」，左边第一格是「拍摄」入口。
+    """
+    _tap_xy("first_video")
     time.sleep(3.5)
     return _dump("creator_preview")
 
@@ -184,43 +295,117 @@ def looks_private(items):
     return [h for h in PRIVATE_HINTS if h in joined]
 
 
-def publish_and_wait(items, seconds=90):
-    """点一键发布 → 标注来源 → 等上传完成。返回 (ok, items)。"""
-    if not _tap_text(items, "一键发布"):
+def publish_and_wait(items, seconds=300):
+    """点一键发布 → 等合成/上传完成，出现「发布成功」即算提交。
+
+    一分钟左右的视频合成加上传实测要 2~4 分钟，窗口给到 5 分钟。
+    """
+    if not _tap_text(items, "一键发布") and not _tap_text(items, "发布"):
         _tap_xy("publish_btn")
-    time.sleep(4.0)
-    items = _dump("creator_source")
-    joined = " ".join(i["text"] for i in items)
-    if "信息来源" in joined or "含AI生成内容" in joined:
-        _tap_text(items, "含AI生成内容")
-        time.sleep(2.0)
-        items = _dump("creator_publishing")
+    time.sleep(6.0)
 
     deadline = time.time() + seconds
+    last = ""
     while time.time() < deadline:
         items = _dump("creator_upload")
         texts = " ".join(i["text"] for i in items)
-        if "分享至" in texts or "发布成功" in texts:
+        if "发布成功" in texts or "分享至" in texts:
             log("  上传完成")
             return True, items
-        if "发布中" in texts or "%" in texts:
-            log("  还在上传…")
+        pct = [i["text"] for i in items if "%" in i["text"]]
+        cur = (pct[0] if pct else "") + (" 合成中" if "合成中" in texts else "")
+        if cur and cur != last:
+            log("  还在合成/上传… %s" % cur)
+            last = cur
         time.sleep(8)
     return False, _dump("creator_upload_timeout")
 
 
-def verify_task(state, keyword, state_key):
-    """回创作中心确认任务状态。"""
+def close_share(items):
+    if find(items, "分享至"):
+        _tap_xy("share_close")
+        time.sleep(1.5)
+        return _dump("creator_after_share", tries=2, delay=1.5)
+    return items
+
+
+def verify_task(state, keyword, state_key, items=None):
+    """确认任务状态。
+
+    发布成功后「分享至」面板就盖在创作中心上，关掉面板这一页本身就是创作中心，
+    直接读它，不用重启 App——重启会落到推荐流或第三方页，看不到任务行。
+    """
+    if items is not None:
+        texts = " ".join(i["text"] for i in items)
+        if "激励任务" not in texts:
+            time.sleep(2.0)
+            items = _dump("creator_verify", tries=2, delay=2.0)
+            texts = " ".join(i["text"] for i in items)
+        if "激励任务" in texts:
+            items, found = scroll_to_task(items, keyword, tries=3)
+            done = task_done(items, keyword) if found else None
+            log("  任务「%s」状态：%s" % (keyword, {True: "已完成/审核中", False: "仍待完成", None: "无法判断"}[done]))
+            if done:
+                state[state_key] = time.strftime("%Y-%m-%d")
+            return done
+        log("  当前页不是创作中心，重启确认")
     if not open_creator():
         log("  创作中心打不开，无法确认任务状态")
         return None
     items = _dump("creator_verify")
-    items, found = scroll_to_task(items, keyword, tries=2)
+    items, found = scroll_to_task(items, keyword, tries=3)
     done = task_done(items, keyword) if found else None
     log("  任务「%s」状态：%s" % (keyword, {True: "已完成/审核中", False: "仍待完成", None: "无法判断"}[done]))
     if done:
         state[state_key] = time.strftime("%Y-%m-%d")
     return done
+
+
+def _prepare_video_task(keyword, state, state_key, video_idx_key):
+    """三个视频任务的公共前半段：找任务 → 推视频 → 去完成 → 选片 → 私密校验。
+
+    返回 (items, already_done)。items 为 None 表示没法继续；already_done 为 True
+    表示今天已经做过，调用方按成功处理。
+    """
+    items = _dump("creator_home")
+    items, found = scroll_to_task(items, keyword)
+    if not found:
+        log("  没找到「%s」任务行" % keyword)
+        return None, False
+
+    if task_done(items, keyword):
+        log("  今天已完成，跳过")
+        state[state_key] = time.strftime("%Y-%m-%d")
+        return None, True
+
+    pool = video_pool()
+    if not pool:
+        log("  视频池为空：配 TTBOT_VIDEO_POOL 指向竖屏 mp4 目录")
+        return None, False
+    idx = state.get(video_idx_key, 0) % len(pool)
+    video = pool[idx]
+    state[video_idx_key] = (idx + 1) % len(pool)
+    log("  用第 %d/%d 条：%s" % (idx + 1, len(pool), video.name))
+
+    # 先推视频再进相机页：相机页的相册列表在进入时才加载，后推会拿到旧顺序
+    push_video(video)
+
+    if not tap_task_start(items, keyword):
+        return None, False
+    time.sleep(3.0)
+
+    open_album()
+    items = pick_first_video()
+    if not items:
+        log("  预览页没出来")
+        return None, False
+    log("  预览页：%s" % [i["text"] for i in items][:12])
+    hints = looks_private(items)
+    if hints:
+        log("  预览页命中私密特征词 %s，中止发布（预期是技术视频 %s）" % (hints, video.name))
+        back()
+        return None, False
+    return items, False
 
 
 def cmd_creator_video(state):
@@ -230,52 +415,19 @@ def cmd_creator_video(state):
     if not open_creator():
         log("  创作中心打不开")
         return False
-    items = _dump("creator_home")
-    items, found = scroll_to_task(items, keyword)
-    if not found:
-        log("  没找到「%s」任务行" % keyword)
-        return False
 
-    if task_done(items, keyword):
-        log("  今天已发过，跳过")
-        state["creator_video_done"] = time.strftime("%Y-%m-%d")
+    items, already = _prepare_video_task(keyword, state, "creator_video_done", "creator_video_idx")
+    if already:
         return True
-
-    pool = video_pool()
-    if not pool:
-        log("  视频池为空：配 TTBOT_VIDEO_POOL 指向竖屏 mp4 目录")
-        return False
-    idx = state.get("creator_video_idx", 0) % len(pool)
-    video = pool[idx]
-    state["creator_video_idx"] = (idx + 1) % len(pool)
-    log("  用第 %d/%d 条：%s" % (idx + 1, len(pool), video.name))
-
-    if not _tap_text(items, "去完成", what="（发视频任务）"):
-        return False
-    time.sleep(3.0)
-
-    push_video(video)
-    items = pick_video()
-    if not items:
-        log("  预览页没出来")
-        return False
-    log("  预览页：%s" % [i["text"] for i in items][:12])
-    hints = looks_private(items)
-    if hints:
-        log("  预览页命中私密特征词 %s，中止发布（预期是技术视频 %s）" % (hints, video.name))
-        back()
+    if items is None:
         return False
 
     ok, items = publish_and_wait(items)
     if not ok:
         log("  上传超时，屏幕：%s" % [i["text"] for i in items][:15])
         return False
-
-    if find(items, "分享至"):
-        _tap_xy("share_close")
-        time.sleep(1.5)
-
-    return bool(verify_task(state, keyword, "creator_video_done"))
+    items = close_share(items)
+    return bool(verify_task(state, keyword, "creator_video_done", items))
 
 
 def cmd_creator_music(state):
@@ -285,61 +437,27 @@ def cmd_creator_music(state):
     if not open_creator():
         log("  创作中心打不开")
         return False
-    items = _dump("creator_home")
-    items, found = scroll_to_task(items, keyword)
-    if not found:
-        log("  没找到「%s」任务行" % keyword)
-        return False
 
-    if task_done(items, keyword):
-        log("  今天已完成，跳过")
-        state["creator_music_done"] = time.strftime("%Y-%m-%d")
+    items, already = _prepare_video_task(keyword, state, "creator_music_done", "creator_music_idx")
+    if already:
         return True
-
-    pool = video_pool()
-    if not pool:
-        log("  视频池为空")
-        return False
-    idx = state.get("creator_music_idx", 0) % len(pool)
-    video = pool[idx]
-    state["creator_music_idx"] = (idx + 1) % len(pool)
-    log("  用第 %d/%d 条：%s" % (idx + 1, len(pool), video.name))
-
-    if not _tap_text(items, "去完成", what="（音乐视频任务）"):
-        return False
-    time.sleep(3.0)
-
-    push_video(video)
-    items = pick_video()
-    if not items:
-        log("  预览页没出来")
-        return False
-    log("  预览页：%s" % [i["text"] for i in items][:12])
-    hints = looks_private(items)
-    if hints:
-        log("  预览页命中私密特征词 %s，中止发布（预期是技术视频 %s）" % (hints, video.name))
-        back()
+    if items is None:
         return False
 
-    # 点「选择配乐」，选第一条，关闭面板
     if not _tap_text(items, "选择配乐"):
         log("  预览页没有「选择配乐」按钮，屏幕：%s" % [i["text"] for i in items][:12])
         return False
-    time.sleep(3.0)
+    time.sleep(4.0)
     items = _dump("creator_music_panel")
-    if not _tap_text(items, "创作的原声"):
-        hit = find(items, "配乐")
-        if hit:
-            tap(hit["x"], hit["y"] + 130)
+    # 配乐面板：第一行是「@xxx创作的原声」，点它
+    if "创作的原声" in " ".join(i["text"] for i in items):
+        _tap_text(items, "创作的原声")
+    else:
+        _tap_xy("music_first")
     time.sleep(5.0)
     items = _dump("creator_music_selected")
-    if find(items, "音量") or "旁白" in " ".join(i["text"] for i in items):
-        # 配乐面板还开着，关掉
-        hit = find(items, "×")
-        if hit:
-            tap(hit["x"], hit["y"])
-        else:
-            _tap_xy("music_close")
+    if "配乐" in " ".join(i["text"] for i in items):
+        _tap_xy("music_close")
         time.sleep(2.0)
         items = _dump("creator_preview2")
     log("  配乐已选")
@@ -348,17 +466,16 @@ def cmd_creator_music(state):
     if not ok:
         log("  上传超时")
         return False
-    if find(items, "分享至"):
-        _tap_xy("share_close")
-        time.sleep(1.5)
-
-    return bool(verify_task(state, keyword, "creator_music_done"))
+    items = close_share(items)
+    return bool(verify_task(state, keyword, "creator_music_done", items))
 
 
-def cmd_creator_note(state):
-    """发优质笔记观点（0.2 元）：≥15 字 + 定位。"""
-    log("=== 创作中心：发优质笔记观点 ===")
-    keyword = "发优质笔记观点"
+def _compose_text_post(keyword, state, state_key, idx_key, user_text, need_location=True):
+    """笔记观点和微头条共用：任务行 → 编辑器 → 输文案 → 加定位 → 发布 → 确认。
+
+    两条任务进的是同一个编辑器，只是顶部横幅文案不同（笔记 ≥15 字 + 图或定位，
+    微头条 带图或额外编辑 10 字以上），所以流程完全一样。
+    """
     if not open_creator():
         log("  创作中心打不开")
         return False
@@ -370,77 +487,107 @@ def cmd_creator_note(state):
 
     if task_done(items, keyword):
         log("  今天已完成，跳过")
-        state["creator_note_done"] = time.strftime("%Y-%m-%d")
+        state[state_key] = time.strftime("%Y-%m-%d")
         return True
 
-    idx = state.get("creator_note_idx", 0) % len(NOTE_POOL)
-    text = NOTE_POOL[idx]
-    state["creator_note_idx"] = (idx + 1) % len(NOTE_POOL)
-    log("  用第 %d/%d 条文案（%d 字）" % (idx + 1, len(NOTE_POOL), len(text)))
+    idx = state.get(idx_key, 0) % len(user_text)
+    text = user_text[idx]
+    state[idx_key] = (idx + 1) % len(user_text)
+    log("  用第 %d/%d 条文案（%d 字）" % (idx + 1, len(user_text), len(text)))
 
-    if not _tap_text(items, "去完成", what="（笔记任务）"):
+    if not tap_task_start(items, keyword):
         return False
     time.sleep(3.0)
     dismiss_popups()
 
-    # 点输入区，清空原有内容，输入文案
+    # 点输入区输入文案：编辑器偶发不接管输入焦点，广播后没效果就重点再输
     items = _dump("creator_note_editor")
-    if not _tap_text(items, "说点什么") and not _tap_text(items, "做了这么多年"):
+    if not _tap_text(items, "说点什么"):
         _tap_xy("note_editor_input")
-    time.sleep(1.5)
-    clear_text()
-    input_text(text)
-    time.sleep(1.0)
-    items = _dump("creator_note_typed")
-    joined = " ".join(i["text"] for i in items)
-    if text[:8] not in joined:
+    time.sleep(2.0)
+    entered = False
+    for attempt in range(3):
+        if not ime_ready():
+            log("  默认输入法不是 ADBKeyboard，重设")
+        # ADB_CLEAR_TEXT 会把输入框焦点弄丢，清完必须再点一次才收得到广播
+        clear_text()
+        _tap_text(items, "说点什么") or _tap_xy("note_editor_input")
+        time.sleep(2.0)
+        input_text(text)
+        time.sleep(1.5)
+        items = _dump("creator_note_typed")
+        if _typed(items, text):
+            entered = True
+            break
+        log("  文案没输进去（第 %d 次），重新点输入区" % (attempt + 1))
+        if "说点什么" in " ".join(i["text"] for i in items):
+            _tap_text(items, "说点什么") or _tap_xy("note_editor_input")
+            time.sleep(2.0)
+    if not entered:
         log("  文案没输进去，屏幕：%s" % [i["text"] for i in items][:15])
         return False
     log("  文案已输入")
 
-    # 添加位置（满足「带图或定位」）
-    if not _tap_text(items, "添加位置"):
-        log("  没找到「添加位置」")
-        return False
-    time.sleep(3.0)
-    items = _dump("creator_note_location")
-    if "正在加载" in " ".join(i["text"] for i in items):
-        time.sleep(4.0)
-        items = _dump("creator_note_location2")
-    if not _tap_text(items, NOTE_LOCATION):
-        # 退回到第一个地点行
-        for i in items:
-            if 300 < i["y"] < 900 and i["y"] != 282:
-                tap(i["x"], i["y"])
+    if need_location:
+        # 添加位置（满足「带图或定位」）：点行右端箭头进列表，第一行是城市、第二行「天津市·和平区」
+        loc_row = find(items, "添加位置")
+        if loc_row:
+            tap(980, loc_row["y"])
+        else:
+            _tap_xy("add_location")
+        time.sleep(3.0)
+        items = _dump("creator_note_location")
+        for _ in range(4):
+            if "正在加载" not in " ".join(i["text"] for i in items):
                 break
-    time.sleep(3.0)
-    items = _dump("creator_note_pub")
-    if NOTE_LOCATION not in " ".join(i["text"] for i in items):
-        log("  位置没选上，屏幕：%s" % [i["text"] for i in items][:15])
+            time.sleep(3.0)
+            items = _dump("creator_note_location")
+        if find(items, "所在位置"):
+            tap(300, LOCATION_ROW_Y)
+        time.sleep(3.0)
+        items = _dump("creator_note_pub")
+        loc_row = find(items, "添加位置")
+        # 选上之后，右侧会出现「天津市·和平区 ×」这类文字
+        picked = any(loc_row and abs(i["y"] - loc_row["y"]) < 40 and i["x"] > 500 for i in items)
+        if not picked:
+            log("  位置没选上，屏幕：%s" % [i["text"] for i in items][:15])
+            return False
 
     # 发布
-    if not _tap_text(items, "发布", what="（笔记发布按钮）"):
-        return False
+    if not _tap_text(items, "发布"):
+        _tap_xy("note_publish")
     time.sleep(6.0)
     items = _dump("creator_note_result")
     texts = " ".join(i["text"] for i in items)
-    if "发布成功" not in texts and "分享至" not in texts and "审核" not in texts:
+    if "发布成功" not in texts and "分享至" not in texts:
         log("  发布结果不明，屏幕：%s" % [i["text"] for i in items][:15])
         return False
-    log("  笔记已提交")
+    log("  已提交")
+    items = close_share(items)
 
-    if find(items, "分享至"):
-        _tap_xy("share_close")
-        time.sleep(2.0)
+    return bool(verify_task(state, keyword, state_key, items))
 
-    return bool(verify_task(state, keyword, "creator_note_done"))
+
+def cmd_creator_note(state):
+    """发优质笔记观点（0.2 元）：≥15 字 + 定位。"""
+    log("=== 创作中心：发优质笔记观点 ===")
+    return _compose_text_post("发优质笔记观点", state, "creator_note_done",
+                             "creator_note_idx", NOTE_POOL)
+
+
+def cmd_creator_micro(state):
+    """发日常微头条（0.1 元）：带图或额外编辑 10 字以上。"""
+    log("=== 创作中心：发日常微头条 ===")
+    return _compose_text_post("发日常微头条", state, "creator_micro_done",
+                             "creator_micro_idx", MICRO_POOL)
 
 
 def cmd_creator(state):
-    """按顺序跑创作中心三个可自动化的每日任务。"""
+    """按顺序跑创作中心四个每日任务。"""
     results = {}
     for name, fn in (("video", cmd_creator_video),
                      ("note", cmd_creator_note),
+                     ("micro", cmd_creator_micro),
                      ("music", cmd_creator_music)):
         try:
             results[name] = fn(state)
@@ -450,6 +597,24 @@ def cmd_creator(state):
         time.sleep(random.uniform(4, 8))
 
     log("=== 创作中心汇总 ===")
+    for k, v in results.items():
+        log("  %s: %s" % (k, "成功" if v else "失败"))
+    return all(results.values())
+
+
+def cmd_creator_today(state, names):
+    """只跑指定任务（补做某几项时用）。"""
+    fns = {"video": cmd_creator_video, "note": cmd_creator_note,
+           "micro": cmd_creator_micro, "music": cmd_creator_music}
+    results = {}
+    for name in names:
+        try:
+            results[name] = fns[name](state)
+        except Exception as e:
+            log("%s 异常：%s" % (name, str(e)[:150]))
+            results[name] = False
+        time.sleep(random.uniform(4, 8))
+    log("=== 创作中心汇总（%s）===" % ",".join(names))
     for k, v in results.items():
         log("  %s: %s" % (k, "成功" if v else "失败"))
     return all(results.values())
