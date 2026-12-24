@@ -129,9 +129,11 @@ systemctl list-timers | grep toutiao
 
 ## 和脉脉共用手机
 
-同一部手机还跑脉脉的手机发帖（`~/workspace/小活/maimai-earning-bot`）。两边都会抢前台、
-改默认输入法，同时跑会互相打断。锁的实现在 `~/workspace/_shared/phone_lock.py`。
+同一部手机还跑脉脉的手机发帖（`~/workspace/小活/maimai-earning-bot`）。两边都会抢前台，
+同时跑会互相打断。锁的实现在 `~/workspace/_shared/phone_lock.py`。
 
+- **默认不碰机主的输入法**（2026-12-21 定）：`TT_ALLOW_IME_SWITCH` 不是 1 时不切，
+  要输中文的笔记任务会直接失败。显式设 1 才临时借 ADBKeyBoard，退出时原样还回去。
 - **头条默认等 10 分钟**（`TTBOT_LOCK_WAIT`）。脉脉发一条只要几十秒，头条的定时任务等得起。
 - 等满 10 分钟还拿不到，就报「跳过」并钉钉通知，不会硬抢。返回码 1、`status: busy`。
 - 锁是 PID 文件，持有进程死了会被自动接管，不需要手动清。

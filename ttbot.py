@@ -104,8 +104,34 @@ def device_online():
     return False
 
 
+def _pick_serial():
+    """默认走隧道；隧道不在、又只插了一台 USB 机时改用那台。
+
+    手机上 WiFi 地址会随路由器变，USB 序列号则固定；两者都不可用时
+    保持默认值，让 ensure_device 报清楚是哪个设备找不到。
+    """
+    global SERIAL
+    if os.getenv("TTBOT_SERIAL"):
+        return
+    try:
+        out = subprocess.run([ADB, "devices"], capture_output=True, timeout=15).stdout.decode("utf-8", "replace")
+    except Exception:
+        return
+    devs = [line.split("\t")[0] for line in out.splitlines()[1:] if "\tdevice" in line]
+    if SERIAL in devs or len(devs) != 1:
+        return
+    log("隧道 %s 不在，改用 USB 设备 %s" % (SERIAL, devs[0]))
+    SERIAL = devs[0]
+
+
+def device_locked():
+    out = adb("shell", "dumpsys", "trust")
+    return "deviceLocked=1" in out
+
+
 def ensure_device():
     """返回 (ok, err)。先 connect，再检查列表。"""
+    _pick_serial()
     try:
         if ":" in SERIAL:
             out = adb("connect", SERIAL, timeout=15)
@@ -120,9 +146,22 @@ def ensure_device():
 
 
 def wake():
+    """唤醒并尝试滑开锁屏；有机主密码的机器滑不开，留给调用方报错。
+
+    右上角「免打扰/勿扰」浮层会吃掉第一次滑动，所以滑两次再判定。
+    """
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
     adb("shell", "svc", "power", "stayon", "true")
-    time.sleep(0.8)
+    time.sleep(1.0)
+    if not device_locked():
+        return True
+    adb("shell", "wm", "dismiss-keyguard")
+    for _ in range(2):
+        adb("shell", "input", "swipe", "540", "1900", "540", "500", "300")
+        time.sleep(1.5)
+        if not device_locked():
+            return True
+    return False
 
 
 def shot(name):
@@ -361,7 +400,13 @@ def main():
         return 1
 
     try:
-        wake()
+        if not wake():
+            err = "手机停在机主密码锁屏，adb 滑不开；需手动解锁或放宽锁屏"
+            log(err)
+            notify("[通知] 头条赚钱任务失败｜手机锁屏未解锁\n%s\n设备：%s\n时间：%s"
+                   % (err, SERIAL, time.strftime("%Y-%m-%d %H:%M")), tag="ttbot-locked")
+            print(json.dumps({"status": "locked", "error": err}, ensure_ascii=False))
+            return 1
         results = {}
         try:
             if cmd in ("signin", "daily"):

@@ -17,6 +17,7 @@
 坐标按 1080x2340、density 440 标定（2026-12-19 按头条当前版本重新走了一遍）。
 """
 import base64
+import contextlib
 import os
 import random
 import time
@@ -93,23 +94,56 @@ def _tap_text(items, sub, nth=0, what=""):
     return True
 
 
+ADB_IME = "com.android.adbkeyboard/.AdbIME"
+
+# 是否允许临时切走机主的输入法。**默认不切**（2026-12-21 机主要求）：ADBKeyBoard
+# 一旦设成默认输入法，她自己就打不了字，而且旧版代码切了不还。
+# 只有显式 TT_ALLOW_IME_SWITCH=1 才切一次，且 pid 级兜底保证退出时还回去。
+ALLOW_IME_SWITCH = os.getenv("TT_ALLOW_IME_SWITCH") == "1"
+
+
+def _current_ime():
+    return adb("shell", "settings", "get", "secure", "default_input_method").strip()
+
+
+def _set_ime(ime):
+    return "selected" in adb("shell", "ime", "set", ime)
+
+
+@contextlib.contextmanager
+def adb_keyboard():
+    """临时借用 ADBKeyBoard 打中文，退出时原样还回去。
+
+    不允许切换时不做任何事——中文压根打不进去，让上层直接失败并说明原因，
+    而不是静默把机主的键盘改掉。
+    """
+    if not ALLOW_IME_SWITCH:
+        log("  TT_ALLOW_IME_SWITCH 未开启：不切输入法。中文输入会失败。")
+        yield False
+        return
+    previous = _current_ime()
+    adb("shell", "ime", "enable", ADB_IME)
+    if not _set_ime(ADB_IME):
+        raise RuntimeError("切不到 ADBKeyBoard：%s" % ADB_IME)
+    try:
+        yield True
+    finally:
+        if previous and previous != ADB_IME:
+            if _set_ime(previous):
+                log("  输入法已还回去：%s" % previous)
+            else:
+                log("  切回 %s 失败，请在设置里手动选回" % previous)
+
+
 def input_text(text):
-    """用 ADBKeyboard 输入中文。
+    """用 ADBKeyboard 输入中文。调用方负责用 adb_keyboard() 包住。
 
     长中文串走 ADB_INPUT_TEXT 会被截断或整条丢掉（2026-12-20 实测 59 字一条没进去），
     改用 ADB_INPUT_B64；短串 TEXT 正常，但统一走 B64 省得两套路径各坏一次。
     """
-    adb("shell", "ime", "enable", "com.android.adbkeyboard/.AdbIME")
-    adb("shell", "ime", "set", "com.android.adbkeyboard/.AdbIME")
-    time.sleep(0.8)
     b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
     adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64)
     time.sleep(1.5)
-
-
-def ime_ready():
-    out = adb("shell", "settings", "get", "secure", "default_input_method")
-    return "adbkeyboard" in out.lower()
 
 
 def _typed(items, text):
@@ -140,20 +174,21 @@ def _restart_app():
     """清栈启动头条，停在主界面。
 
     只 force-stop 再 start 不够：Android 会把上次的任务栈（比如「豆包」聊天页）原样恢复，
-    结果前台根本不是主界面，「我的」和底部导航都不在。用 CLEAR_TASK 起，并对残留的
-    非主界面反复返回。
+    结果前台根本不是主界面，「我的」和底部导航都不在。用 CLEAR_TASK 起，再轮询前台。
+
+    前台迟迟不切时**重新拉一次**，不要按返回键：返回只是把当前前台（微信、桌面或其他
+    App）越退越远，头条还是起不来。2026-12-21 就是连退三次失败。
     """
-    adb("shell", "am", "force-stop", PKG)
-    time.sleep(1.5)
-    adb("shell", "am", "start", "--activity-clear-task", "-n", "%s/.activity.MainActivity" % PKG)
-    time.sleep(6.0)
-    for _ in range(3):
-        if "activity.MainActivity" in _foreground():
-            return True
-        log("  前台不是头条主界面，返回一层")
-        back()
-        time.sleep(1.0)
-    return "activity.MainActivity" in _foreground()
+    for attempt in range(3):
+        adb("shell", "am", "force-stop", PKG)
+        time.sleep(1.5)
+        adb("shell", "am", "start", "--activity-clear-task", "-n", "%s/.activity.MainActivity" % PKG)
+        for _ in range(6):
+            time.sleep(1.5)
+            if "activity.MainActivity" in _foreground():
+                return True
+        log("  第 %d 次拉起没进主界面：%s" % (attempt + 1, _foreground()[-90:]))
+    return False
 
 
 def dismiss_popups(attempts=3):
@@ -506,23 +541,25 @@ def _compose_text_post(keyword, state, state_key, idx_key, user_text, need_locat
         _tap_xy("note_editor_input")
     time.sleep(2.0)
     entered = False
-    for attempt in range(3):
-        if not ime_ready():
-            log("  默认输入法不是 ADBKeyboard，重设")
-        # ADB_CLEAR_TEXT 会把输入框焦点弄丢，清完必须再点一次才收得到广播
-        clear_text()
-        _tap_text(items, "说点什么") or _tap_xy("note_editor_input")
-        time.sleep(2.0)
-        input_text(text)
-        time.sleep(1.5)
-        items = _dump("creator_note_typed")
-        if _typed(items, text):
-            entered = True
-            break
-        log("  文案没输进去（第 %d 次），重新点输入区" % (attempt + 1))
-        if "说点什么" in " ".join(i["text"] for i in items):
+    with adb_keyboard() as can_type:
+        if not can_type:
+            log("  不允许切输入法（TT_ALLOW_IME_SWITCH 未设为 1），输入中文会失败")
+            return False
+        for attempt in range(3):
+            # ADB_CLEAR_TEXT 会把输入框焦点弄丢，清完必须再点一次才收得到广播
+            clear_text()
             _tap_text(items, "说点什么") or _tap_xy("note_editor_input")
             time.sleep(2.0)
+            input_text(text)
+            time.sleep(1.5)
+            items = _dump("creator_note_typed")
+            if _typed(items, text):
+                entered = True
+                break
+            log("  文案没输进去（第 %d 次），重新点输入区" % (attempt + 1))
+            if "说点什么" in " ".join(i["text"] for i in items):
+                _tap_text(items, "说点什么") or _tap_xy("note_editor_input")
+                time.sleep(2.0)
     if not entered:
         log("  文案没输进去，屏幕：%s" % [i["text"] for i in items][:15])
         return False
